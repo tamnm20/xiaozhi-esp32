@@ -17,12 +17,10 @@
 #include <esp_hmac.h>
 #endif
 
-#include <algorithm>
-#include <charconv>
 #include <cstring>
-#include <expected>
-#include <system_error>
 #include <vector>
+#include <sstream>
+#include <algorithm>
 
 #define TAG "Ota"
 
@@ -76,7 +74,7 @@ std::unique_ptr<Http> Ota::SetupHttp() {
 /* 
  * Specification: https://ccnphfhqs21z.feishu.cn/wiki/FjW6wZmisimNBBkov6OcmfvknVd
  */
-NetworkResult<> Ota::CheckVersion() {
+esp_err_t Ota::CheckVersion() {
     auto& board = Board::GetInstance();
     auto app_desc = esp_app_get_description();
 
@@ -87,7 +85,7 @@ NetworkResult<> Ota::CheckVersion() {
     std::string url = GetCheckVersionUrl();
     if (url.length() < 10) {
         ESP_LOGE(TAG, "Check version URL is not properly set");
-        return std::unexpected(NetworkError::InvalidArgument());
+        return ESP_ERR_INVALID_ARG;
     }
 
     auto http = SetupHttp();
@@ -96,19 +94,16 @@ NetworkResult<> Ota::CheckVersion() {
     std::string method = data.length() > 0 ? "POST" : "GET";
     http->SetContent(std::move(data));
 
-    if (auto opened = http->Open(method, url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
-        return opened;
+    if (!http->Open(method, url)) {
+        int last_error = http->GetLastError();
+        ESP_LOGE(TAG, "Failed to open HTTP connection, code=0x%x", last_error);
+        return last_error;
     }
 
     auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return std::unexpected(status_code.error());
-    }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to check version, status code: %d", *status_code);
-        return std::unexpected(NetworkError::HttpFailed(*status_code));
+    if (status_code != 200) {
+        ESP_LOGE(TAG, "Failed to check version, status code: %d", status_code);
+        return status_code;
     }
 
     data = http->ReadAll();
@@ -121,7 +116,7 @@ NetworkResult<> Ota::CheckVersion() {
     cJSON *root = cJSON_Parse(data.c_str());
     if (root == NULL) {
         ESP_LOGE(TAG, "Failed to parse JSON response");
-        return std::unexpected(NetworkError::ProtocolError());
+        return ESP_ERR_INVALID_RESPONSE;
     }
 
     has_activation_code_ = false;
@@ -246,7 +241,7 @@ NetworkResult<> Ota::CheckVersion() {
     }
 
     cJSON_Delete(root);
-    return {};
+    return ESP_OK;
 }
 
 void Ota::MarkCurrentVersionValid() {
@@ -284,18 +279,13 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
 
     auto network = Board::GetInstance().GetNetwork();
     auto http = network->CreateHttp(0);
-    if (auto opened = http->Open("GET", firmware_url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
+    if (!http->Open("GET", firmware_url)) {
+        ESP_LOGE(TAG, "Failed to open HTTP connection");
         return false;
     }
 
-    auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return false;
-    }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to get firmware, status code: %d", *status_code);
+    if (http->GetStatusCode() != 200) {
+        ESP_LOGE(TAG, "Failed to get firmware, status code: %d", http->GetStatusCode());
         return false;
     }
 
@@ -316,19 +306,18 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
     size_t total_read = 0, recent_read = 0;
     auto last_calc_time = esp_timer_get_time();
     while (true) {
-        auto ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
-        if (!ret) {
-            ESP_LOGE(TAG, "Failed to read HTTP data: %s", ret.error().ToString().c_str());
+        int ret = http->Read(buffer + buffer_offset, PAGE_SIZE - buffer_offset);
+        if (ret < 0) {
+            ESP_LOGE(TAG, "Failed to read HTTP data: %s", esp_err_to_name(ret));
             heap_caps_free(buffer);
             return false;
         }
-        int n = *ret;
 
         // Calculate speed and progress every second
-        recent_read += n;
-        total_read += n;
-        buffer_offset += n;
-        if (esp_timer_get_time() - last_calc_time >= 1000000 || n == 0) {
+        recent_read += ret;
+        total_read += ret;
+        buffer_offset += ret;
+        if (esp_timer_get_time() - last_calc_time >= 1000000 || ret == 0) {
             size_t progress = total_read * 100 / content_length;
             ESP_LOGI(TAG, "Progress: %u%% (%u/%u), Speed: %uB/s", progress, total_read, content_length, recent_read);
             if (callback) {
@@ -357,7 +346,7 @@ bool Ota::Upgrade(const std::string& firmware_url, std::function<void(int progre
         }
 
         // Write to flash when buffer is full (4KB) or it's the last chunk
-        bool is_last_chunk = (n == 0);
+        bool is_last_chunk = (ret == 0);
         if (buffer_offset == PAGE_SIZE || (is_last_chunk && buffer_offset > 0)) {
             auto err = esp_ota_write(update_handle, buffer, buffer_offset);
             if (err != ESP_OK) {
@@ -402,58 +391,31 @@ bool Ota::StartUpgrade(std::function<void(int progress, size_t speed)> callback)
 }
 
 
-// Versions are compared as dot-separated decimal numbers. Parsing must never throw: exceptions are
-// disabled in this project, so a malformed string from the server would otherwise terminate the
-// firmware instead of being reported as an error.
-std::expected<std::vector<int>, std::string> Ota::ParseVersion(const std::string& version) {
-    std::vector<int> version_numbers;
-    size_t start = 0;
-
-    while (true) {
-        size_t end = version.find('.', start);
-        std::string segment =
-            version.substr(start, end == std::string::npos ? std::string::npos : end - start);
-
-        int value = 0;
-        auto [ptr, ec] = std::from_chars(segment.data(), segment.data() + segment.size(), value);
-        if (segment.empty() || ec != std::errc() || ptr != segment.data() + segment.size()) {
-            return std::unexpected("invalid version segment \"" + segment + "\"");
-        }
-        version_numbers.push_back(value);
-
-        if (end == std::string::npos) {
-            return version_numbers;
-        }
-        start = end + 1;
+std::vector<int> Ota::ParseVersion(const std::string& version) {
+    std::vector<int> versionNumbers;
+    std::stringstream ss(version);
+    std::string segment;
+    
+    while (std::getline(ss, segment, '.')) {
+        versionNumbers.push_back(std::stoi(segment));
     }
+    
+    return versionNumbers;
 }
 
 bool Ota::IsNewVersionAvailable(const std::string& currentVersion, const std::string& newVersion) {
-    auto current = ParseVersion(currentVersion);
-    if (!current) {
-        ESP_LOGW(TAG, "Cannot parse current version \"%s\": %s", currentVersion.c_str(),
-                 current.error().c_str());
-        return false;
-    }
-
-    auto newer = ParseVersion(newVersion);
-    if (!newer) {
-        // Never report an update we cannot compare, otherwise a malformed version string would
-        // trigger a firmware downgrade or an endless upgrade loop.
-        ESP_LOGW(TAG, "Ignoring firmware version \"%s\": %s", newVersion.c_str(),
-                 newer.error().c_str());
-        return false;
-    }
-
-    for (size_t i = 0; i < std::min(current->size(), newer->size()); ++i) {
-        if ((*newer)[i] > (*current)[i]) {
+    std::vector<int> current = ParseVersion(currentVersion);
+    std::vector<int> newer = ParseVersion(newVersion);
+    
+    for (size_t i = 0; i < std::min(current.size(), newer.size()); ++i) {
+        if (newer[i] > current[i]) {
             return true;
-        } else if ((*newer)[i] < (*current)[i]) {
+        } else if (newer[i] < current[i]) {
             return false;
         }
     }
-
-    return newer->size() > current->size();
+    
+    return newer.size() > current.size();
 }
 
 std::string Ota::GetActivationPayload() {
@@ -511,21 +473,17 @@ esp_err_t Ota::Activate() {
     std::string data = GetActivationPayload();
     http->SetContent(std::move(data));
 
-    if (auto opened = http->Open("POST", url); !opened) {
-        ESP_LOGE(TAG, "Failed to open HTTP connection: %s", opened.error().ToString().c_str());
+    if (!http->Open("POST", url)) {
+        ESP_LOGE(TAG, "Failed to open HTTP connection");
         return ESP_FAIL;
     }
-
+    
     auto status_code = http->GetStatusCode();
-    if (!status_code) {
-        ESP_LOGE(TAG, "Failed to read HTTP status: %s", status_code.error().ToString().c_str());
-        return ESP_FAIL;
-    }
-    if (*status_code == 202) {
+    if (status_code == 202) {
         return ESP_ERR_TIMEOUT;
     }
-    if (*status_code != 200) {
-        ESP_LOGE(TAG, "Failed to activate, code: %d, body: %s", *status_code, http->ReadAll().c_str());
+    if (status_code != 200) {
+        ESP_LOGE(TAG, "Failed to activate, code: %d, body: %s", status_code, http->ReadAll().c_str());
         return ESP_FAIL;
     }
 

@@ -16,6 +16,7 @@ public:
     virtual ~SingleLed();
 
     void OnStateChanged() override;
+    void BlinkForRobotWave(int times, int interval_ms);
 
 private:
     std::mutex mutex_;

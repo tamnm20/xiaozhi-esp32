@@ -1,0 +1,13 @@
+music/*.mp3
+music/*.m4a
+music/*.wav
+music/*.ogg
+music/*.flac
+music/*.aac
+music/*.webm
+music/*.opus
+lyrics/*.lrc
+__pycache__/
+*.pyc
+server_config.json
+cookies.txt

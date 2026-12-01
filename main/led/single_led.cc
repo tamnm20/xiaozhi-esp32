@@ -87,6 +87,11 @@ void SingleLed::Blink(int times, int interval_ms) {
     StartBlinkTask(times, interval_ms);
 }
 
+void SingleLed::BlinkForRobotWave(int times, int interval_ms) {
+    SetColor(0, 0, DEFAULT_BRIGHTNESS);
+    Blink(times, interval_ms);
+}
+
 void SingleLed::StartContinuousBlink(int interval_ms) {
     StartBlinkTask(BLINK_INFINITE, interval_ms);
 }

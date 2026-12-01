@@ -8,7 +8,6 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
-#include "lvgl_display/lvgl_image.h"
 #include "settings.h"
 
 #define TAG "Display"
@@ -16,8 +15,6 @@
 Display::Display() {}
 
 Display::~Display() {}
-
-void Display::SetPreviewImage(std::unique_ptr<LvglImage> image) {}
 
 void Display::SetStatus(const char* status) { ESP_LOGW(TAG, "SetStatus: %s", status); }
 
@@ -36,6 +33,14 @@ void Display::SetEmotion(const char* emotion) { ESP_LOGW(TAG, "SetEmotion: %s", 
 void Display::SetChatMessage(const char* role, const char* content) {
     ESP_LOGW(TAG, "Role:%s", role);
     ESP_LOGW(TAG, "     %s", content);
+}
+
+void Display::SetMusicInfo(const char* song_name) {
+    SetChatMessage("system", song_name != nullptr ? song_name : "");
+}
+
+void Display::SetMusicLyrics(const char* lyrics) {
+    SetChatMessage("assistant", lyrics != nullptr ? lyrics : "");
 }
 
 void Display::ClearChatMessages() {

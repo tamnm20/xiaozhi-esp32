@@ -3,10 +3,10 @@
 #include "assets/lang_config.h"
 #include "audio_codec.h"
 #include "board.h"
-#include "cjson_utils.h"
 #include "display.h"
 #include "mcp_server.h"
 #include "mqtt_protocol.h"
+#include "music.h"
 #include "settings.h"
 #include "system_info.h"
 #include "text_glyph_payload.h"
@@ -72,8 +72,6 @@ void Application::Initialize() {
     auto codec = board.GetAudioCodec();
     audio_service_.Initialize(codec);
     audio_service_.Start();
-    ESP_LOGI(TAG, "After board/audio init");
-    SystemInfo::PrintHeapStats();
 
     AudioServiceCallbacks callbacks;
     callbacks.on_send_queue_available = [this]() {
@@ -338,28 +336,20 @@ void Application::HandleActivationDoneEvent() {
 
     has_server_time_ = ota_->HasServerTime();
 
-    // Protocol start may have already raised MAIN_EVENT_ERROR. Do not replace
-    // that alert with the "ready" UI/sound — the main loop can process both
-    // events back-to-back because the activation task is lower priority.
-    const bool has_error = !last_error_message_.empty();
-    if (!has_error) {
-        auto display = Board::GetInstance().GetDisplay();
-        std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
-        display->ShowNotification(message.c_str());
-        display->SetChatMessage("system", "");
-    }
+    auto display = Board::GetInstance().GetDisplay();
+    std::string message = std::string(Lang::Strings::VERSION) + ota_->GetCurrentVersion();
+    display->ShowNotification(message.c_str());
+    display->SetChatMessage("system", "");
 
     // Release OTA object after activation is complete
     ota_.reset();
     auto& board = Board::GetInstance();
     board.SetPowerSaveLevel(PowerSaveLevel::LOW_POWER);
 
-    if (!has_error) {
-        Schedule([this]() {
-            // Play the success sound to indicate the device is ready
-            audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
-        });
-    }
+    Schedule([this]() {
+        // Play the success sound to indicate the device is ready
+        audio_service_.PlaySound(Lang::Sounds::OGG_SUCCESS);
+    });
 }
 
 void Application::ActivationTask() {
@@ -449,21 +439,21 @@ void Application::CheckNewVersion() {
         auto display = board.GetDisplay();
         display->SetStatus(Lang::Strings::CHECKING_NEW_VERSION);
 
-        auto check = ota_->CheckVersion();
-        if (!check) {
+        esp_err_t err = ota_->CheckVersion();
+        if (err != ESP_OK) {
             retry_count++;
             if (retry_count >= MAX_RETRY) {
                 ESP_LOGE(TAG, "Too many retries, exit version check");
                 return;
             }
 
-            const auto& err = check.error();
-            char error_message[160];
+            char error_message[128];
             int error_message_length =
-                snprintf(error_message, sizeof(error_message), "%s", err.ToString().c_str());
+                snprintf(error_message, sizeof(error_message), "code=%d, url=%s", err,
+                         ota_->GetCheckVersionUrl().c_str());
             if (error_message_length < 0 ||
                 error_message_length >= static_cast<int>(sizeof(error_message))) {
-                snprintf(error_message, sizeof(error_message), "%s", err.Message());
+                snprintf(error_message, sizeof(error_message), "code=%d", err);
             }
 
             char buffer[320];
@@ -472,7 +462,7 @@ void Application::CheckNewVersion() {
                          retry_delay, error_message);
             if (alert_message_length < 0 ||
                 alert_message_length >= static_cast<int>(sizeof(buffer))) {
-                snprintf(buffer, sizeof(buffer), "%s", err.Message());
+                snprintf(buffer, sizeof(buffer), "code=%d", err);
             }
             Alert(Lang::Strings::ERROR, buffer, "cloud_off", Lang::Sounds::OGG_EXCLAMATION);
 
@@ -621,13 +611,32 @@ void Application::InitializeProtocol() {
             if (!cJSON_IsString(state)) {
                 return;
             }
+            auto music = Board::GetInstance().GetMusic();
+            bool music_active = music && (music->IsPlaying() || music->IsDownloading());
             if (strcmp(state->valuestring, "start") == 0) {
                 Schedule([this]() {
+                    auto cur_music = Board::GetInstance().GetMusic();
+                    if (cur_music && (cur_music->IsPlaying() || cur_music->IsDownloading())) {
+                        return;
+                    }
                     aborted_ = false;
                     SetDeviceState(kDeviceStateSpeaking);
                 });
             } else if (strcmp(state->valuestring, "stop") == 0) {
                 Schedule([this]() {
+                    auto cur_music = Board::GetInstance().GetMusic();
+                    if (cur_music && (cur_music->IsPlaying() || cur_music->IsDownloading())) {
+                        pending_listening_start_ = false;
+                        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+                            protocol_->CloseAudioChannel();
+                        }
+                        if (GetDeviceState() != kDeviceStateIdle) {
+                            SetDeviceState(kDeviceStateIdle);
+                        }
+                        audio_service_.EnableWakeWordDetection(false);
+                        audio_service_.EnableVoiceProcessing(false);
+                        return;
+                    }
                     if (GetDeviceState() == kDeviceStateSpeaking) {
                         if (listening_mode_ == kListeningModeManualStop) {
                             SetDeviceState(kDeviceStateIdle);
@@ -638,7 +647,7 @@ void Application::InitializeProtocol() {
                 });
             } else if (strcmp(state->valuestring, "sentence_start") == 0) {
                 auto text = cJSON_GetObjectItem(root, "text");
-                if (cJSON_IsString(text)) {
+                if (cJSON_IsString(text) && !music_active) {
                     std::vector<TextGlyph> glyphs;
                     uint8_t bpp = 0;
                     if (!TextGlyphPayload::Parse(root, glyphs, bpp)) {
@@ -647,6 +656,10 @@ void Application::InitializeProtocol() {
                     ESP_LOGI(TAG, "<< %s", text->valuestring);
                     Schedule([display, message = std::string(text->valuestring),
                               glyphs = std::move(glyphs), bpp]() {
+                        auto cur_music = Board::GetInstance().GetMusic();
+                        if (cur_music && (cur_music->IsPlaying() || cur_music->IsDownloading())) {
+                            return;
+                        }
                         display->AddTextGlyphs(glyphs, bpp);
                         display->SetChatMessage("assistant", message.c_str());
                     });
@@ -703,16 +716,12 @@ void Application::InitializeProtocol() {
 #if CONFIG_RECEIVE_CUSTOM_MESSAGE
         } else if (strcmp(type->valuestring, "custom") == 0) {
             auto payload = cJSON_GetObjectItem(root, "payload");
-            CJsonStringUniquePtr root_json(cJSON_PrintUnformatted(root));
-            ESP_LOGI(TAG, "Received custom message: %s", root_json ? root_json.get() : "");
+            ESP_LOGI(TAG, "Received custom message: %s", cJSON_PrintUnformatted(root));
             if (cJSON_IsObject(payload)) {
-                CJsonStringUniquePtr payload_json(cJSON_PrintUnformatted(payload));
-                if (payload_json) {
-                    Schedule(
-                        [this, display, payload_str = std::string(payload_json.get())]() {
-                            display->SetChatMessage("system", payload_str.c_str());
-                        });
-                }
+                Schedule(
+                    [this, display, payload_str = std::string(cJSON_PrintUnformatted(payload))]() {
+                        display->SetChatMessage("system", payload_str.c_str());
+                    });
             } else {
                 ESP_LOGW(TAG, "Invalid custom message format: missing payload");
             }
@@ -762,7 +771,6 @@ void Application::Alert(const char* status, const char* message, const char* emo
 }
 
 void Application::DismissAlert() {
-    last_error_message_.clear();
     if (GetDeviceState() == kDeviceStateIdle) {
         auto display = Board::GetInstance().GetDisplay();
         display->SetStatus(Lang::Strings::STANDBY);
@@ -777,7 +785,54 @@ void Application::StartListening() { xEventGroupSetBits(event_group_, MAIN_EVENT
 
 void Application::StopListening() { xEventGroupSetBits(event_group_, MAIN_EVENT_STOP_LISTENING); }
 
+void Application::OnMusicFinished() {
+    pending_listening_start_ = false;
+    aborted_ = false;
+    if (protocol_ && protocol_->IsAudioChannelOpened()) {
+        protocol_->CloseAudioChannel();
+    }
+    if (GetDeviceState() != kDeviceStateIdle) {
+        SetDeviceState(kDeviceStateIdle);
+    } else {
+        auto display = Board::GetInstance().GetDisplay();
+        if (display) {
+            display->SetStatus(Lang::Strings::STANDBY);
+            display->SetEmotion("neutral");
+        }
+        audio_service_.EnableVoiceProcessing(false);
+        audio_service_.EnableWakeWordDetection(true);
+    }
+}
+
 void Application::HandleToggleChatEvent() {
+    auto music = Board::GetInstance().GetMusic();
+    if (music && (music->IsPlaying() || music->IsDownloading())) {
+        ESP_LOGI(TAG, "Interrupting active music to listen for new command");
+        music->StopStreaming();
+        audio_service_.ResetDecoder();
+        pending_listening_start_ = false;
+        aborted_ = false;
+
+        if (GetDeviceState() == kDeviceStateSpeaking) {
+            AbortSpeaking(kAbortReasonNone);
+        }
+        if (protocol_ && protocol_->IsAudioChannelOpened()) {
+            protocol_->CloseAudioChannel();
+            // OnAudioChannelClosed() schedules SetDeviceState(kDeviceStateIdle);
+            // schedule a fresh listening transition after it so 1 click starts listening.
+            Schedule([this]() {
+                if (GetDeviceState() != kDeviceStateIdle) {
+                    SetDeviceState(kDeviceStateIdle);
+                }
+                ToggleChatState();
+            });
+            return;
+        }
+        if (GetDeviceState() != kDeviceStateIdle) {
+            SetDeviceState(kDeviceStateIdle);
+        }
+    }
+
     auto state = GetDeviceState();
 
     if (state == kDeviceStateNotifying) {
@@ -1007,15 +1062,9 @@ void Application::HandleStateChangedEvent() {
     switch (new_state) {
         case kDeviceStateUnknown:
         case kDeviceStateIdle:
-            // Keep a just-raised network error visible. SetDeviceState(idle)
-            // queues STATE_CHANGED after Alert(), and the idle handler would
-            // otherwise wipe the status, emotion, and chat message.
-            if (last_error_message_.empty()) {
-                display->SetStatus(Lang::Strings::STANDBY);
-                display->ClearChatMessages();  // Clear messages first
-                display->SetEmotion(
-                    "neutral");  // Then set emotion (wechat mode checks child count)
-            }
+            display->SetStatus(Lang::Strings::STANDBY);
+            display->ClearChatMessages();    // Clear messages first
+            display->SetEmotion("neutral");  // Then set emotion (wechat mode checks child count)
             audio_service_.EnableVoiceProcessing(false);
             audio_service_.EnableWakeWordDetection(true);
             break;

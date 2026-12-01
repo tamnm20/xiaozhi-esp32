@@ -46,6 +46,7 @@ public:
     ~LcdDisplay();
     virtual void SetEmotion(const char* emotion) override;
     virtual void SetChatMessage(const char* role, const char* content) override;
+    virtual void SetMusicLyrics(const char* lyrics) override;
     virtual void ClearChatMessages() override;
     virtual void SetPreviewImage(std::unique_ptr<LvglImage> image) override;
     virtual void SetupUI() override;
@@ -53,7 +54,7 @@ public:
     virtual void SetTheme(Theme* theme) override;
 
     // Set whether to hide chat messages/subtitles
-    virtual void SetHideSubtitle(bool hide) override;
+    void SetHideSubtitle(bool hide);
 };
 
 // SPI LCD display
